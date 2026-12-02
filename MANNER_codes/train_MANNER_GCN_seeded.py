@@ -53,7 +53,7 @@ from scipy.sparse import issparse
 import torch
 from torch_geometric.data import Data
 
-from Train_GCN import GCNWithDecoder2
+from Train_GCN import MANNER_GCN
 
 # ----------------------------------------------------------------------------
 # Arguments
