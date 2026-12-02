@@ -216,7 +216,7 @@ print(f"GCN input: {data.num_nodes:,} spots, {data.num_node_features} features, 
 # 3. Train
 # ----------------------------------------------------------------------------
 set_seed(args.seed, args.deterministic)          # re-seed right before weight initialization
-model = GCNWithDecoder2(args.n_gene_PC, args.hidden_dim, args.output_dim).to(device)
+model = MANNER_GCN(args.n_gene_PC, args.hidden_dim, args.output_dim).to(device)
 if device.type == "cuda":
     torch.cuda.empty_cache()
 gpu_reset_peak()                                 # GPU peak of the training stage only
