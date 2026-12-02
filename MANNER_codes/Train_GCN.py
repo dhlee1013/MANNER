@@ -87,7 +87,7 @@ def create_gcn_input(gcn_preprocess_dir, gcn_filename, edge_index_filename, n_ge
     return data
 
 
-class GCNWithDecoder2(torch.nn.Module):
+class MANNER_GCN(torch.nn.Module):
     """Two-layer GCN encoder (input_dim -> hidden_dim -> output_dim) with a two-layer MLP decoder
     (output_dim -> hidden_dim -> input_dim)."""
 
