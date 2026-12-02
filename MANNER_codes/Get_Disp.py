@@ -1,64 +1,94 @@
-import scanpy as sc
-from scipy.sparse import issparse
-from sklearn.linear_model import LinearRegression
-from tqdm import tqdm
+"""
+Gene-level dispersion and dropout-rate estimation for MANNER (Detect_Genes).
+
+Detect_Genes requires RAW COUNTS (not log1p-transformed), because the estimation assumes a negative
+binomial distribution of the counts.
+"""
 import numpy as np
 import pandas as pd
-import seaborn as sns
-import matplotlib.pyplot as plt
+import scanpy as sc
+from scipy.sparse import issparse
+from scipy.optimize import fmin_l_bfgs_b as optim
+from sklearn.linear_model import LinearRegression
 
 
-## Detect_Genes calculated the rho (dropout rate parameter)
-## Detect_Genes need RAW COUNTS to meet NegBin Assumption
-## DO NOT log(1+x) transform gene expression for Detect_Genes
-
-def Detect_Genes(adata, nper = 1000, quantile = 0.95, permutated="gene", threshold_value=0.99):
-    ## threshold_value is used to remove extreme outliers during bootstrapping
-    # X must be the count matrix
-    print("fit regression and calculate dropout rate")
-    X = adata.X
-    nspot, ngene = adata.shape
+def _col_mean_var(X):
+    """Column mean and population variance (ddof=0, same as np.var) without densifying."""
     if issparse(X):
-        X = X.A
-    mus = X.mean(axis=0)
-    vars = X.var(axis=0)
+        X = X.tocsr().astype(np.float64)
+        mean = np.asarray(X.mean(axis=0)).ravel()
+        mean_sq = np.asarray(X.multiply(X).mean(axis=0)).ravel()
+    else:
+        X = np.asarray(X, dtype=np.float64)
+        mean = X.mean(axis=0)
+        mean_sq = (X ** 2).mean(axis=0)
+    return mean, np.maximum(mean_sq - mean ** 2, 0.0)
 
-    # fit the regression
+
+def _col_zero_fraction(X):
+    """Fraction of zero entries per column (explicitly stored zeros count as zeros)."""
+    if issparse(X):
+        return 1.0 - np.asarray((X != 0).sum(axis=0)).ravel() / X.shape[0]
+    return np.mean(X == 0, axis=0)
+
+
+def Detect_Genes(adata, nper=1000, quantile=0.95, permutated="gene", threshold_value=0.99):
+    """
+    Estimate the negative binomial dispersion shared by all genes and each gene's reference dropout rate.
+
+    The dispersion rho (phi in the Methods; Var = mu + mu^2 / rho) is estimated by regressing
+    (variance - mean) on mean^2 across genes, excluding genes above the threshold_value quantile of
+    (variance - mean) as outliers. Its uncertainty is assessed by bootstrapping genes
+    (permutated="gene") or spots (permutated="spot") nper times. The dispersion is then optimized so that
+    the predicted dropout rates match the bootstrap medians, and each gene's reference dropout rate
+    (used by the decoder's KL term) is computed from it.
+
+    Parameters
+    ----------
+    adata : AnnData
+        Raw counts in adata.X (dense or sparse).
+    nper : int
+        Number of bootstrap iterations.
+    quantile : float
+        Upper quantile of the bootstrap dropout rates (the lower quantile is 1 - quantile); genes whose
+        observed dropout rate lies outside this interval are flagged in var["is.DEN"].
+    permutated : {"gene", "spot"}
+        Resampling unit of the bootstrap.
+    threshold_value : float
+        Quantile of (variance - mean) above which genes are excluded from the regression.
+
+    Returns
+    -------
+    adata : AnnData
+        With var["mu"], var["Dropout"] (observed), var["FittedDropout"] (from the regression),
+        var["RefDropout"] (from the optimized dispersion), var["is.DEN"] (0: within the interval,
+        1: observed dropout below, 2: above), and uns["optimized_rho"].
+    """
+    print("fit regression and calculate dropout rate")
+    X = adata.X                      # kept sparse if sparse: no dense copy
+    nspot, ngene = adata.shape
+    mus, vars = _col_mean_var(X)
+
+    # Regression of (variance - mean) on mean^2; genes above the threshold_value quantile of
+    # (variance - mean) are excluded from the dispersion estimate only (dropout rates are still
+    # computed for all genes)
     ys = vars - mus
-    ################################################################################
-    ## March 2025 addition to remove extreme outliers from linear regression for rho
-    ## We mask out top 1% outliers ONLY for RHO ESTIMATION
-    ## We still estimate dropout rates for all genes, without masking
-    # Compute threshold to remove top 1% outliers
-    threshold = np.percentile(ys, threshold_value*100)
-
-    # Create mask to exclude top 1% of ys values
-    mask = ys < threshold  # shape: (ngene,)
-
-    # Prepare filtered regression inputs
-    mus2_masked = (mus**2)[mask]
-    ys_masked = ys[mask]
-
-    # Reshape for sklearn
-    XX = mus2_masked.reshape(-1, 1)
-    y = ys_masked.reshape(-1, 1)
-
-    ##number of gene after filtering out outliers; this will be used for boostrapping
+    threshold = np.percentile(ys, threshold_value * 100)
+    mask = ys < threshold
+    XX = (mus ** 2)[mask].reshape(-1, 1)
+    y = ys[mask].reshape(-1, 1)
     n_gene_masked = XX.shape[0]
-    ################################################################################
 
-    lm_fit = LinearRegression(fit_intercept=False)
-    lm_model = lm_fit.fit(X=XX, y=y)
-    rho = 1/lm_model.coef_
+    # rho == phi in Methods: NB dispersion, Var = mu + mu^2/phi
+    lm_model = LinearRegression(fit_intercept=False).fit(X=XX, y=y)
+    rho = 1 / lm_model.coef_
     print(f"Observed Dropout Parameter (rho)= {rho}")
-    observedDropouts = np.mean(X==0, axis=0)
-    predDropouts = (rho/(mus+rho))**rho
-    predDropouts = predDropouts.reshape(-1)
+    observedDropouts = _col_zero_fraction(X)
+    predDropouts = ((rho / (mus + rho)) ** rho).reshape(-1)
 
     print(f"NaNs in predDropouts: {np.isnan(predDropouts).sum()}")
     print(f"Positive infs in predDropouts: {np.isposinf(predDropouts).sum()}")
     print(f"Negative infs in predDropouts: {np.isneginf(predDropouts).sum()}")
-
     if np.any(predDropouts < 0):
         print("predDropouts contains negative values!")
     else:
@@ -66,32 +96,25 @@ def Detect_Genes(adata, nper = 1000, quantile = 0.95, permutated="gene", thresho
 
     print("Start the bootstrap")
     preds = []
-
-    i = 0  # valid iteration counter
-    attempts = 0  # total attempts
+    i = 0          # valid bootstrap iterations
+    attempts = 0   # all attempts, including invalid ones
 
     while i < nper:
         attempts += 1
-
         try:
             if permutated == "gene":
-                #ids = np.random.choice(ngene, ngene)
-                ids = np.random.choice(n_gene_masked,n_gene_masked)
-                ## since we already masked out 1% outlier in XX and y, Xnew and ynew are already outlier-filtered
+                # resample genes among those kept for the regression
+                ids = np.random.choice(n_gene_masked, n_gene_masked)
                 Xnew = XX[ids]
                 ynew = y[ids]
-
             else:
+                # resample spots and recompute the gene statistics, with the same outlier exclusion
                 ids = np.random.choice(nspot, nspot)
                 Xmat = X[ids, :]
-                New_mus = Xmat.mean(axis=0)
-                New_vars = Xmat.var(axis=0)
+                New_mus, New_vars = _col_mean_var(Xmat)
                 New_ys = New_vars - New_mus
-                New_mus2 = New_mus**2
-                Xnew = New_mus2.reshape(len(mus), 1)
+                Xnew = (New_mus ** 2).reshape(len(mus), 1)
                 ynew = New_ys.reshape(len(mus), 1)
-
-                ##March 2020: outlier masking set by threshold_value parameter
                 threshold = np.percentile(ynew, threshold_value * 100)
                 mask = ynew.flatten() < threshold
                 Xnew = Xnew[mask]
@@ -99,30 +122,23 @@ def Detect_Genes(adata, nper = 1000, quantile = 0.95, permutated="gene", thresho
 
             lm_model_new = LinearRegression(fit_intercept=False).fit(X=Xnew, y=ynew)
             rho_new = 1 / lm_model_new.coef_
-
-            # Check for bad rho
             if not np.isfinite(rho_new).all() or np.any(rho_new <= 0):
                 print(f"Invalid rho in attempt {attempts}. Skipping...")
                 continue
 
-            # Predict dropout
             with np.errstate(divide='ignore', invalid='ignore'):
                 predDropoutsNew = (rho_new / (mus + rho_new)) ** rho_new
-
-            # Check prediction validity
             if not np.isfinite(predDropoutsNew).all():
                 print(f"NaNs or infs in predDropoutsNew in attempt {attempts}. Skipping...")
                 continue
 
             preds.append(predDropoutsNew.reshape(-1))
-            i += 1  # Only increment if successful
-
+            i += 1
         except Exception as e:
             print(f"Exception in bootstrap attempt {attempts}: {e}")
             continue
 
     print(f"Completed {nper} valid bootstraps in {attempts} attempts.")
-
 
     preds = pd.DataFrame(np.array(preds), columns=adata.var_names)
     quantile1 = 1 - quantile
@@ -138,30 +154,27 @@ def Detect_Genes(adata, nper = 1000, quantile = 0.95, permutated="gene", thresho
     adata.var['Dropout'] = observedDropouts
     adata.var['FittedDropout'] = predDropouts
 
-    from scipy.optimize import fmin_l_bfgs_b as optim
-    
-    ## April 2025: new opt_f to handle extreme rho values
     def opt_f(params, *args):
-        rho_opt = np.clip(params[0], 1e-6, 1e3)  # Constrain rho to valid range
+        """Squared difference between the bootstrap median and the predicted dropout rates."""
+        rho_opt = np.clip(params[0], 1e-6, 1e3)
         middle_bound = np.array(args[0])
         mus = np.array(args[1])
-    
         epsilon = 1e-6
         try:
             predicted = (rho_opt / (mus + rho_opt + epsilon)) ** rho_opt
             if not np.all(np.isfinite(predicted)):
-                return np.inf  # Penalize invalid values
+                return np.inf
             cost_res = np.sum((middle_bound - predicted) ** 2)
         except Exception as e:
             print(f"Exception in opt_f: {e}")
-            cost_res = np.inf  # Return large cost if something breaks
+            cost_res = np.inf
         return cost_res
 
-    ## April 2025: Bound rho_opt_res to prevent errors
-    #rho_opt_res = optim(opt_f, x0 = rho, args=(middle_bound,mus), approx_grad=1)
     rho_opt_res = optim(opt_f, x0=rho, args=(middle_bound, mus), bounds=[(1e-6, 1e3)], approx_grad=1)
+    rho_opt = float(np.ravel(rho_opt_res[0])[0])
 
-    rho_opt = rho_opt_res[0]
+    # Reference dropout rate for the KL term of the decoder, from the optimized dispersion
+    adata.var["RefDropout"] = (rho_opt / (mus + rho_opt)) ** rho_opt
     ix_impute = np.where(observedDropouts > upper_bound)[0]
     ix_downgrade = np.where(observedDropouts < lower_bound)[0]
     print(f"{len(ix_impute) + len(ix_downgrade)} genes need to be de-noised.")
@@ -174,17 +187,8 @@ def Detect_Genes(adata, nper = 1000, quantile = 0.95, permutated="gene", thresho
     adata.var["is.DEN"] = den_indicator
     adata.uns["optimized_rho"] = rho_opt
 
-    # Remove intermediate variables to save memory
-    # del adata.var["mu"]
     del adata.var["{:.2f}".format(quantile1)]
     del adata.var["{:.2f}".format(0.5)]
     del adata.var["{:.2f}".format(quantile2)]
 
     return adata
-
-
-if __name__=="__main__":
-    adata = sc.read_h5ad("data/IDC.h5ad")
-    res = Detect_Genes(adata, permutated="spot")
-    res.write_h5ad("data/IDC_detectedd_by_spot.h5ad")
-    print(res)

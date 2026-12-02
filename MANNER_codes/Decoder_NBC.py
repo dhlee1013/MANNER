@@ -1,42 +1,70 @@
+"""
+MANNER's negative binomial (Gamma-Poisson) decoder.
+
+NBR_plnet maps each spot's GCN embedding to the shape (alpha) and rate (beta) of a Gamma prior on every
+gene's expression rate; with Poisson counts, the marginal distribution of the counts is negative binomial.
+The model is trained with the negative log-likelihood of the counts plus a Kullback-Leibler (KL) term that
+keeps each gene's implied dropout rate close to its reference dropout rate (from Detect_Genes).
+"""
 import torch
 from pyro.distributions import GammaPoisson
 from torch.utils.data import DataLoader, random_split
 import torch.nn.functional as F
 import pytorch_lightning as pl
-# from pytorch_lightning.callbacks.early_stopping import EarlyStopping ##for pytorch_lightning < 1.5
 from pytorch_lightning.callbacks import EarlyStopping
 
-#############################################################
-#############################################################
 
-## Negative log-likelihood for Gamma-Poisson mixture = NegBin distribution for gene expression count data
 def gammapoisson_nll(concentration, rate, y):
+    """Mean negative log-likelihood of the counts y under a Gamma-Poisson (negative binomial) distribution."""
     dist = GammaPoisson(concentration=concentration, rate=rate)
     loss = (-1) * dist.log_prob(y)
     return loss.mean()
 
-#############################################################
-##April 2025: updated code to change KL-divergence loss part
-##Sept 2025: changed exp(con) and exp(rate) to softplus(con) and softplus(rate) for numerical stability
+
+def dropout_kl(concentration, rate, ref_dropout, eps=1e-6):
+    """
+    Bernoulli KL divergence KL(ref || model) of the gene-level dropout rate, averaged over genes.
+
+      model dropout  q_g = (1/B) * sum_s P(Y_gs = 0 | alpha_gs, beta_gs)
+                         = (1/B) * sum_s (beta_gs / (1 + beta_gs)) ** alpha_gs
+      reference      p_g = (phi / (mu_g + phi)) ** phi   (optimized phi from Detect_Genes)
+      KL_g = p_g log(p_g / q_g) + (1 - p_g) log((1 - p_g) / (1 - q_g))
+
+    Computed in log space: log P(Y=0) = -alpha * log(1 + 1/beta).
+    """
+    log_p0 = -concentration * torch.log1p(1.0 / rate)
+    q = torch.exp(log_p0).mean(dim=0).clamp(eps, 1.0 - eps)
+    one_minus_q = (-torch.expm1(log_p0)).mean(dim=0).clamp(eps, 1.0 - eps)   # 1 - q, without cancellation
+    p = ref_dropout.clamp(eps, 1.0 - eps)
+    kl = p * (torch.log(p) - torch.log(q)) + (1.0 - p) * (torch.log1p(-p) - torch.log(one_minus_q))
+    return kl.mean()
+
 
 class NBR_plnet(pl.LightningModule):
-    def __init__(self, n_embed, n_hidden1, n_hidden2, n_output, rho, learning_rate=1e-5):
+    def __init__(self, n_embed, n_hidden1, n_hidden2, n_output, ref_dropout, lam=1.0,
+                 learning_rate=1e-5):
+        """
+        n_embed     : width of the input (GCN embedding)
+        n_hidden1   : size of the first hidden layer
+        n_hidden2   : size of the second hidden layer
+        n_output    : number of genes
+        ref_dropout : per-gene reference dropout rate (length n_output), from Detect_Genes
+        lam         : weight of the dropout KL term relative to the mean negative log-likelihood
+        learning_rate : learning rate of the Adam optimizer
+        """
         super(NBR_plnet, self).__init__()
         self.learning_rate = learning_rate
-        self.hidden1 = torch.nn.Linear(n_embed, n_hidden1)  # hidden layer1
-        self.hidden2 = torch.nn.Linear(n_hidden1, n_hidden2)  # hidden layer2
-        self.predict_con = torch.nn.Linear(n_hidden2, n_output)  # output layer for concentration parameter
-        self.predict_rate = torch.nn.Linear(n_hidden2, n_output)  # output layer for rate parameter
-        self.rho = rho.to(self.device)  # Move rho to the correct device when created
-
-        ## small epsilon to prevent log(0) issues
+        self.lam = lam
+        self.hidden1 = torch.nn.Linear(n_embed, n_hidden1)
+        self.hidden2 = torch.nn.Linear(n_hidden1, n_hidden2)
+        self.predict_con = torch.nn.Linear(n_hidden2, n_output)   # shape (alpha)
+        self.predict_rate = torch.nn.Linear(n_hidden2, n_output)  # rate (beta)
+        # buffer: moves with the model between devices, not trained
+        self.register_buffer("ref_dropout", torch.as_tensor(ref_dropout, dtype=torch.float32))
         self.eps = 1e-6
 
     def forward(self, x1):
-        # Move input to the same device as the model
         x1 = x1.to(self.device)
-        # Ensure rho is also on the same device
-        self.rho = self.rho.to(self.device)
 
         x = F.relu(self.hidden1(x1))
         x = F.relu(self.hidden2(x))
@@ -44,88 +72,45 @@ class NBR_plnet(pl.LightningModule):
         con_raw = self.predict_con(x)
         rate_raw = self.predict_rate(x)
 
-        ##use softplus(x)= ln(1+exp(x)) instead of just x for numerical stability
-        cal_con = F.softplus(con_raw)+self.eps
-        cal_rate = F.softplus(rate_raw)+self.eps
+        # softplus keeps the shape and rate positive
+        cal_con = F.softplus(con_raw) + self.eps
+        cal_rate = F.softplus(rate_raw) + self.eps
 
-        # clamp to avoid extremely small or large values
+        # bounded for numerical stability
         cal_con = torch.clamp(cal_con, min=self.eps, max=1e6)
         cal_rate = torch.clamp(cal_rate, min=self.eps, max=1e6)
 
         return cal_con, cal_rate
 
-    def training_step(self, batch, batch_idx):
+    def _shared_step(self, batch, batch_idx, stage):
         x1, y = batch
-        x1 = x1.to(self.device)  # Ensure input tensors are on the correct device
-        y = y.to(self.device)
-
+        x1 = x1.to(self.device)
         cal_con, cal_rate = self.forward(x1)
-        ## no need for exponentition since softplus ensures positive con and rate parameter for gamma-poisson nll
-        loss1 = gammapoisson_nll(concentration=cal_con, rate=cal_rate, y=y)
-        mu = torch.round(cal_con / cal_rate)
+        y = y.to(self.device, dtype=cal_con.dtype)
 
-        ##dropout/KL computation
-        binary_mat = (y == 0).type(torch.FloatTensor).to(self.device)  # Ensure binary_mat is on the correct device
-        dropout = torch.mean(binary_mat, dim=0).to(self.device)  # Ensure dropout is on the correct device
-        pred_dropout = torch.pow(self.rho / (torch.mean(mu, dim=0) + self.rho), self.rho).to(self.device)  # Ensure pred_dropout is on the correct device
+        loss1 = gammapoisson_nll(concentration=cal_con, rate=cal_rate, y=y)   # mean over spots x genes
+        loss2 = dropout_kl(cal_con, cal_rate, self.ref_dropout, eps=self.eps) # mean over genes
+        loss = loss1 + self.lam * loss2
 
-        # April 2025: Clamp to avoid log(0)
-        dropout = torch.clamp(dropout, min=self.eps, max=1.0 - self.eps)
-        pred_dropout = torch.clamp(pred_dropout, min=self.eps, max=1.0 - self.eps)
-
-        # April 2025: Updated KL divergence loss
-        loss2 = F.kl_div(pred_dropout.log(), dropout, reduction='sum', log_target=False)
-
-        loss = loss1 + loss2
-        self.log('train_loss', loss, on_step=False, on_epoch=True, prog_bar=False)
-
-        # --- PRINT INITIAL LOSS ---
-        if batch_idx == 0 and self.current_epoch == 0:
-            print(f"⚡ Initial training loss (first batch, epoch 0): {loss.item():.4f}")
-
-        return loss
-
-    def validation_step(self, batch, batch_idx):
-        x1, y = batch
-        x1 = x1.to(self.device)  # Ensure input tensors are on the correct device
-        y = y.to(self.device)
-
-        cal_con, cal_rate = self.forward(x1)
-
-        loss1 = gammapoisson_nll(concentration=cal_con, rate=cal_rate, y=y)
-
-        mu = torch.round(cal_con / cal_rate)
-
-        binary_mat = (y == 0).type(torch.FloatTensor).to(self.device)  # Ensure binary_mat is on the correct device
-        dropout = torch.mean(binary_mat, dim=0).to(self.device)  # Ensure dropout is on the correct device
-        pred_dropout = torch.pow(self.rho / (torch.mean(mu, dim=0) + self.rho), self.rho).to(self.device)  # Ensure pred_dropout is on the correct device
-
-        ##April 2025: clamp values to prevent log(0) in kullback-leibler KL = sum_g[dropout_g * log(dropout_g / pred_dropout_g)]
-        dropout = torch.clamp(dropout, min=self.eps, max=1.0 - self.eps)
-        pred_dropout = torch.clamp(pred_dropout, min=self.eps, max=1.0 - self.eps)
-
-        ##April 2025: Kullback-Leibler loss for pred vs observed dropout rates
-        loss2 = F.kl_div(pred_dropout.log(), dropout, reduction='sum',log_target=False)
-
-        loss = loss1 + loss2
-        
-        # Debug info if loss is NaN or inf
         if not torch.isfinite(loss):
-            print(f"\n⚠️ Non-finite loss in validation batch {batch_idx}")
-            print(f"  loss1: {loss1.item()}, loss2: {loss2.item()}")
-            print(f"  dropout (mean): {dropout.mean().item():.4f}")
-            print(f"  pred_dropout (mean): {pred_dropout.mean().item():.4f}")
-            print(f"  dropout values (first 10): {dropout[:10].cpu().numpy()}")
-            print(f"  pred_dropout values (first 10): {pred_dropout[:10].cpu().detach().numpy()}")
-            print(f"  mu stats → min: {mu.min().item()}, max: {mu.max().item()}, mean: {mu.float().mean().item():.4f}")
+            print(f"\nNon-finite {stage} loss in batch {batch_idx}: "
+                  f"nll={loss1.item()}, kl={loss2.item()}")
             return None
 
-        # --- PRINT INITIAL VALIDATION LOSS ---
-        if batch_idx == 0 and self.current_epoch == 0:
-            print(f"⚡ Initial validation loss (first batch, epoch 0): {loss.item():.4f}")
+        self.log(f"{stage}_loss", loss, on_step=False, on_epoch=True, prog_bar=False)
+        self.log(f"{stage}_nll", loss1, on_step=False, on_epoch=True, prog_bar=False)
+        self.log(f"{stage}_kl", loss2, on_step=False, on_epoch=True, prog_bar=False)
 
-        self.log('val_loss', loss, on_step=False, on_epoch=True, prog_bar=False)
+        if batch_idx == 0 and self.current_epoch == 0:
+            print(f"Initial {stage} loss (first batch, epoch 0): {loss.item():.4f} "
+                  f"(nll={loss1.item():.4f}, kl={loss2.item():.6f}, lam={self.lam})")
         return loss
+
+    def training_step(self, batch, batch_idx):
+        return self._shared_step(batch, batch_idx, "train")
+
+    def validation_step(self, batch, batch_idx):
+        return self._shared_step(batch, batch_idx, "val")
 
     def configure_optimizers(self):
         optimizer = torch.optim.Adam(self.parameters(), lr=self.learning_rate)
@@ -133,7 +118,7 @@ class NBR_plnet(pl.LightningModule):
 
 
 class TrDataset(torch.utils.data.Dataset):
-    """ Information about the datasets """
+    """Pairs of (embedding, counts) per spot, for the dense decoders."""
     def __init__(self, X1, Y):
         self.x1 = X1
         self.y = Y
@@ -143,5 +128,3 @@ class TrDataset(torch.utils.data.Dataset):
 
     def __len__(self):
         return len(self.x1)
-
-
