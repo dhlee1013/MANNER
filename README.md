@@ -46,9 +46,22 @@ A fully annotated preprocessing script is provided at: [`visHD_CRC_P2_input_prep
 
 ### Step 2 — GCN Training and Embedding Extraction
 
-Using the preprocessed data as input, a Graph Convolutional Network (GCN) is trained and a 64-dimensional spatial embedding is extracted per bin.
+Using the preprocessed data as input, a Graph Convolutional Network (GCN) is trained on the top 300
+principal components of the log1p-transformed gene expression, and a 64-dimensional embedding is
+extracted for each bin:
 
-A fully annotated training script is provided at: [`visHD_CRC_P2_GCN_training.py`](visHD_CRC_P2_GCN_training.py)
+```bash
+python /path/to/MANNER/train_MANNER_GCN_seeded.py \
+    --input_file /path/to/MANNER/visHD_CRC_P2/MANNER_preprocessed/visHD_crc_p2_masked_fulldata0_with_hipt_50PCs_NO_spatial_knn.h5ad \
+    --edge_index /path/to/MANNER/visHD_CRC_P2/MANNER_preprocessed/visHD_crc_p2_masked_fulldata0_hipt_50pc_KNN_25_edge_index.pt \
+    --outdir /path/to/MANNER/visHD_CRC_P2/MANNER_preprocessed/GCN_embedding/ \
+    --output_prefix visHD_crc_p2_300_gene_PCs \
+    --n_gene_PC 300 --seed 0
+```
+
+This writes `visHD_crc_p2_300_gene_PCs_seed0_GCN_embedding_cleaned.h5ad` (raw counts and the GCN embedding in
+`obsm["X_gcn"]`), the input for Step 3, together with the trained model, the training-loss history and plot,
+and a run summary. 
 
 ### Step 3 — MANNER Denoising
 
@@ -56,7 +69,7 @@ Once the gene expression matrix and GCN embeddings are prepared, run MANNER deno
 
 ```bash
 python /path/to/MANNER/Run_MANNER.py \
-    /path/to/MANNER/visHD_CRC_P2/MANNER_preprocessed/GCN_embedding/visHD_crc_p2_300_gene_PCs_GCN_embedding_cleaned.h5ad \
+    /path/to/MANNER/visHD_CRC_P2/MANNER_preprocessed/GCN_embedding/visHD_crc_p2_300_gene_PCs_seed0_GCN_embedding_cleaned.h5ad \
     /path/to/MANNER/visHD_CRC_P2/MANNER_output/ \
     visHD_crc_p2_300_gene_PCs_MANNER_denoised.h5ad \
     --batch_size 64 --lam 1.0 --seed 0
