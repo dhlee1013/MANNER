@@ -353,7 +353,7 @@ def _resolve_output_genes(var_names, output_genes):
     return cols
 
 
-def Decoder_NB_GCN_v3(adata, device, min_cells=10, embed_size=None, batch_size=256,
+def Decoder_NB_GCN_v3(adata, device, min_cells=10, embed_size=None, batch_size=64,
                       n_hidden1=128, n_hidden2=256, detect_outliers=False,
                       learning_rate=1e-4, max_epochs=100, min_delta=1e-4, patience=6,
                       lam=1.0, nper=1000, seed=0,
