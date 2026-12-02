@@ -55,16 +55,38 @@ A fully annotated training script is provided at: [`visHD_CRC_P2_GCN_training.py
 Once the gene expression matrix and GCN embeddings are prepared, run MANNER denoising as follows:
 
 ```bash
-python /path/to/MANNER/MANNER_code/Run_MANNER.py \
+python /path/to/MANNER/Run_MANNER.py \
     /path/to/MANNER/visHD_CRC_P2/MANNER_preprocessed/GCN_embedding/visHD_crc_p2_300_gene_PCs_GCN_embedding_cleaned.h5ad \
-    /path/to/MANNER/visHD_CRC_P2/MANNER_output/visHD_crc_p2_300_gene_PCs_MANNER_denoised.h5ad
+    /path/to/MANNER/visHD_CRC_P2/MANNER_output/ \
+    visHD_crc_p2_300_gene_PCs_MANNER_denoised.h5ad \
+    --batch_size 64 --lam 1.0 --seed 0
 ```
 
-**Arguments:**
+**Positional arguments:**
 | Position | Description |
 |----------|-------------|
-| 1 | Path to preprocessed `.h5ad` file containing raw gene expression count and GCN embeddings |
-| 2 | Path for the denoised output `.h5ad` file |
+| 1 | Path to the preprocessed `.h5ad` file containing raw gene expression counts (`X`) and GCN embeddings (`obsm["X_gcn"]`) |
+| 2 | Output folder (created if it does not exist) |
+| 3 | File name of the denoised output `.h5ad` |
+
+**Optional arguments:**
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--batch_size` | 64 | Minibatch size for decoder training |
+| `--lam` | 1.0 | Weight of the dropout (KL) regularization; 0 uses the likelihood only |
+| `--seed` | 0 | Random seed (train/validation split and weight initialization) |
+| `--learning_rate` | 1e-4 | Learning rate of the Adam optimizer |
+| `--nper` | 1000 | Bootstrap iterations for estimating gene-level dropout rates |
+| `--decoder` | `v3` | `v3`: low-memory decoder (counts kept sparse); `v1`: original dense decoder |
+| `--output_genes` | `all` | `all`, or a text file with one gene name per line to save only those genes (training always uses all genes) |
+| `--num_workers` | 4 | Number of data-loading workers |
+| `--memmap_path` | none | Optional `.npy` path to store the denoised matrix on disk instead of in memory (for very large datasets) |
+| `--gcn_embedding_file` | none | Optional `.h5ad` whose `obsm["X_gcn"]` replaces the embedding in the input file (matched by spot name), e.g. a GCN trained with a different seed |
+
+**Outputs** (in the output folder):
+- `<output name>.h5ad`: denoised expression in `X` (empirical Bayes posterior mean), with run parameters in `uns["manner_params"]`
+- `<output name>_gene_stats.csv`: per-gene mean, observed and reference dropout rates
+- `training_logs/<output name>/`: per-epoch training and validation loss
 
 ---
 
